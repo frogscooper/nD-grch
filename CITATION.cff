@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the accompanying preprint."
+title: "nD-grch: boundary-skeleton corridor routing in binary space partitions"
+version: "1.0.0"
+date-released: "2026-11-28"
+authors:
+  - alias: "frogscooper"
+    email: "frogscooper@posteo.no"
+    website: "https://frogscooper.dev"
+keywords:
+  - binary space partitioning
+  - orthogonal routing
+  - procedural generation
+  - computational geometry
+preferred-citation:
+  type: article
+  title: "Constructive Orthogonal Corridor Routing in Binary Space Partitions"
+  status: preprint
+  version: "1.0"
+  month: 11
+  year: 2026
+  authors:
+    - alias: "frogscooper"
+  publisher:
+    name: "Zenodo"
+  doi: "10.5281/zenodo.24638819"
+  url: "https://doi.org/10.5281/zenodo.24638819"
