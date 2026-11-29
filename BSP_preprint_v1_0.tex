@@ -1,0 +1,429 @@
+\documentclass[12pt]{article}
+\usepackage[letterpaper,margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{libertinus}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{tikz}
+\usepackage[hidelinks]{hyperref}
+
+\newtheorem{definition}{Definition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\renewcommand{\lstlistingname}{Algorithm}
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,frame=lines,breaklines=true,mathescape=true,upquote=true}
+
+% Fill in after reserving DOIs on Zenodo (see paper/ZENODO.md).
+\newcommand{\paperDOI}{10.5281/zenodo.24638819}
+\newcommand{\codeDOI}{10.5281/zenodo.YYYYYYY}
+
+\newcommand{\interior}{\operatorname{int}}
+\newcommand{\dinf}{\operatorname{dist}_\infty}
+
+\title{\textbf{Constructive Orthogonal Corridor Routing in Binary Space Partitions}\\[0.4em]\large Preprint v1.0\\[0.2em]\normalsize DOI: \href{https://doi.org/\paperDOI}{\paperDOI}}
+\author{frogscooper\\\texttt{frogscooper@posteo.no}\\\url{https://frogscooper.dev}}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Binary space partitioning (BSP) recursively decomposes a region into cells and has long been used for spatial organization in graphics and geometric computation \cite{fuchs1980,tokuta1991}. In procedural generation, BSPs also provide a natural scaffold for placing rooms inside leaf cells \cite{shaker2016chapter}. This paper studies a narrower connection problem: constructing an orthogonal corridor between two rooms using only the BSP that generated them, with no separate global path search, together with a direct condition under which the corridor avoids every other room. We give a routing procedure that, apart from one segment inside each endpoint leaf, travels only along boundaries of the boxes of BSP nodes on the two root-to-leaf paths. We prove that it always terminates with at most $2H+d+3$ axis-parallel segments, where $H$ is the tree height and $d\ge 2$ the dimension; that the resulting centerline never enters the interior of any non-endpoint leaf; and that a corridor of half-width $h$ therefore misses every non-endpoint room whenever $h$ is smaller than the room-to-leaf-boundary clearance $\delta$. The bound $h<\delta$ is tight. Preprint v0.5 analysed a different rule that walks across adjacent leaves. We show that this rule does not satisfy its stated boundary invariant, giving an explicit two-dimensional instance whose centerline passes through a room, and that its implementation can fail to terminate at leaf corners. A Rust implementation, generic over the dimension via const generics, is property-tested over thousands of seeded instances in two to five dimensions.
+\end{abstract}
+
+\paragraph{Keywords.} binary space partitioning, orthogonal routing, rectilinear routing, procedural generation, computational geometry, collision avoidance
+
+\section{Introduction}
+Binary space partitioning was introduced as a hierarchical way to decompose space using recursively chosen separating hyperplanes \cite{fuchs1980}. BSP representations have since appeared in geometric computation and motion planning \cite{tokuta1991}. Separately, the procedural-content-generation literature describes spatial subdivision techniques, including BSP-style decompositions, as tools for constructing game spaces and other generated layouts \cite{shaker2016chapter}.
+
+The implementation that motivated this paper is a procedural dungeon generator. Rooms are placed strictly inside selected BSP leaves, and the BSP hierarchy decides which pairs of rooms to connect. Room placement is straightforward: containment follows directly from the leaf bounds. Connecting two rooms is less immediate. One option is to formulate a search problem over a graph or grid and run a general shortest-path method such as Dijkstra's algorithm or A* \cite{dijkstra1959,hart1968}. That approach is general, but it treats routing as a problem separate from the partition that already generated the geometry.
+
+This paper studies a more specific question:
+\begin{quote}
+Can the BSP that generated the rooms be used directly to construct an orthogonal corridor between two of them, with a direct geometric condition under which the corridor avoids every other room?
+\end{quote}
+
+The intended contribution is narrow. BSP motion planning and rectilinear path planning are established subjects \cite{tokuta1991,deberg1992}, and this manuscript does not claim otherwise. Its contributions are:
+\begin{enumerate}[label=(\roman*)]
+    \item a \emph{boundary-skeleton routing} procedure (Algorithm~\ref{alg:route}) that uses only the boxes of BSP nodes on the two root-to-leaf paths of the rooms being connected;
+    \item complete proofs that the procedure terminates with $O(H+d)$ segments (Theorem~\ref{thm:termination}), that its centerline avoids the interior of every non-endpoint leaf (Theorem~\ref{thm:skeleton}), and that a corridor of half-width $h<\delta$ misses every non-endpoint room, a bound that is tight (Theorem~\ref{thm:width});
+    \item a negative result for the leaf-walking rule analysed in preprint v0.5: an explicit counterexample to its boundary invariant and a demonstrated failure to terminate (Section~\ref{sec:legacy}); and
+    \item a dimension-generic Rust implementation whose routes are checked against every stated invariant by property tests (Section~\ref{sec:evidence}).
+\end{enumerate}
+
+\section{Geometric Model}\label{sec:model}
+
+\begin{definition}[Root box]
+Let
+\[
+B=\prod_{i=1}^{d}[\ell_i,u_i]
+ = \left\{x\in\mathbb{R}^d : \ell_i\le x_i\le u_i\text{ for every }i\right\},
+\]
+where $\ell_i<u_i$ for every coordinate $i$.
+\end{definition}
+
+\begin{definition}[Axis-aligned BSP]
+Each node $w$ of the BSP stores a closed axis-aligned box $B_w$; the root stores $B$. An internal node $w$ chooses an axis $a_w$ and a split value $s_w$ strictly inside the interval of $B_w$ on that axis. Its two children store the boxes obtained by replacing that interval $[\ell,u]$ with $[\ell,s_w]$ (the \emph{lower} child) and with $[s_w,u]$ (the \emph{upper} child). Every other interval is unchanged. The leaves form a finite family $\mathcal{L}$ of boxes whose interiors are pairwise disjoint and whose union is $B$. The \emph{height} $H$ is the maximum number of edges on a root-to-leaf path. The \emph{split face} of $w$ is $F_w=B_w\cap\{x:x_{a_w}=s_w\}$, the common face of its two children.
+\end{definition}
+
+This is the axis-aligned special case of the general BSP idea \cite{fuchs1980}. Two facts about a child $c$ of a node $w$ are used repeatedly. First, $B_c$ and $B_w$ have the same interval on every axis except $a_w$. Second, $B_c$ has $2d$ faces, and all of them except $F_w$ lie in faces of $B_w$.
+
+\begin{definition}[Room and clearance]
+An occupied leaf $L=\prod_i[\ell_{L,i},u_{L,i}]$ carries a room $R_L=\prod_{i}[r^-_{L,i},r^+_{L,i}]$ with $\ell_{L,i}\le r^-_{L,i}\le r^+_{L,i}\le u_{L,i}$. Its clearance is
+\[
+\delta_L=\min_i\min\left\{r^-_{L,i}-\ell_{L,i},\;u_{L,i}-r^+_{L,i}\right\}\ \ge 0,
+\]
+and the room is \emph{strictly inset} when $\delta_L>0$.
+\end{definition}
+
+\begin{definition}[Orthogonal route and corridor]
+An orthogonal route is a polyline $\gamma=(p_0,\ldots,p_k)$ in which consecutive vertices differ in exactly one coordinate, so every segment is parallel to a coordinate axis \cite{deberg1992}. For half-width $h\ge0$ its corridor is the $L_\infty$ thickening
+\[
+C_h(\gamma)=\{x\in\mathbb{R}^d:\dinf(x,\gamma)\le h\}.
+\]
+The $L_\infty$ thickening of an axis-parallel segment is an axis-aligned box. This matches the corridor geometry generated by the implementation, which emits the box $[\min(p,p')-h,\ \max(p,p')+h]$ for every segment $pp'$.
+\end{definition}
+
+\begin{definition}[Connection]
+The generator connects rooms through internal nodes. For an internal node $v$ with split axis $a=a_v$ and value $s=s_v$, it selects a room $R_P$ in a leaf $L_P$ below the lower child $c^-$ and a room $R_Q$ in a leaf $L_Q$ below the upper child $c^+$. The route starts at the centre $p$ of the face of $R_P$ facing the split, so $p_a=r^+_{P,a}$. It ends at the centre $q$ of the face of $R_Q$ facing the split, so $q_a=r^-_{Q,a}$. We call $L_P$ and $L_Q$ the \emph{endpoint leaves}. Let $L_P=w_0,w_1,\ldots,w_m=c^-$ be the path in the tree from $L_P$ up to $c^-$, and let $L_Q=w'_0,\ldots,w'_{m'}=c^+$ be the path from $L_Q$ up to $c^+$.
+\end{definition}
+
+\section{Structural Lemmas}
+
+Let $\Sigma=\bigcup_{L\in\mathcal{L}}\partial L$ denote the \emph{skeleton} of the partition: the union of all leaf boundaries.
+
+\begin{lemma}[Leaf interiors avoid the skeleton]\label{lem:skeleton-interior}
+For every leaf $L$, $\interior L\cap\Sigma=\varnothing$. Moreover $\interior L\cap L'=\varnothing$ for every leaf $L'\ne L$.
+\end{lemma}
+\begin{proof}
+Suppose $x\in\interior L\cap L'$ with $L'\neq L$. Since $L'$ is a box with non-empty interior, every neighbourhood of $x$ meets $\interior L'$. A small neighbourhood of $x$ lies inside $\interior L$, so $\interior L\cap\interior L'\ne\varnothing$, which contradicts the disjointness of leaf interiors. This proves the second claim. For the first, $\partial L\cap\interior L=\varnothing$ trivially, and $\partial L'\subseteq L'$ is disjoint from $\interior L$ for $L'\ne L$ by the second claim.
+\end{proof}
+
+\begin{lemma}[Node boundaries lie on the skeleton]\label{lem:node-boundary}
+For every BSP node $w$, $\partial B_w\subseteq\Sigma$.
+\end{lemma}
+\begin{proof}
+Let $x\in\partial B_w$. The leaves below $w$ cover $B_w$, so $x\in L$ for some leaf $L\subseteq B_w$. Because $x$ lies on a face of $B_w$, some coordinate $j$ has $x_j\in\{\ell_{w,j},u_{w,j}\}$. Since $L\subseteq B_w$ and $x\in L$, that value is also the corresponding bound of $L$ on axis $j$. Hence $x\in\partial L\subseteq\Sigma$.
+\end{proof}
+
+\begin{lemma}[Leaving a child box]\label{lem:child-face}
+Let $c$ be a child of $w$, and let $x\in\partial B_c$ with $x\notin\partial B_w$. Then $x$ lies on the split face $F_w$, that is $x_{a_w}=s_w$.
+\end{lemma}
+\begin{proof}
+Some coordinate $j$ has $x_j$ equal to a bound of $B_c$. If $j\ne a_w$, that bound is also a bound of $B_w$, so $x\in\partial B_w$. If $j=a_w$, one of the two bounds of $B_c$ on axis $a_w$ is a bound of $B_w$ and the other is $s_w$. Since $x\notin\partial B_w$, $x_{a_w}=s_w$.
+\end{proof}
+
+\begin{lemma}[Clearance outside a leaf interior]\label{lem:clearance}
+If $x\notin\interior L$, then $\dinf(x,R_L)\ge\delta_L$.
+\end{lemma}
+\begin{proof}
+Since $x\notin\interior L$, some coordinate $j$ has $x_j\le\ell_{L,j}$ or $x_j\ge u_{L,j}$. Every $y\in R_L$ satisfies $\ell_{L,j}+\delta_L\le y_j\le u_{L,j}-\delta_L$, so $|x_j-y_j|\ge\delta_L$ and $\|x-y\|_\infty\ge\delta_L$.
+\end{proof}
+
+Lemma~\ref{lem:clearance} covers points of $\partial L$, which was the case treated in v0.5. It also covers points outside $L$ altogether, so no separate argument is needed for route segments that never visit $L$.
+
+\section{Boundary-Skeleton Routing}
+
+The procedure has three phases. The \emph{escape} phase on the source side leaves $R_P$ inside its own leaf, then climbs the tree from $L_P$ to $c^-$ while staying on the boundary of the current node box, and finally slides onto the split face $F_v$. The target side is handled symmetrically from $q$. The \emph{connect} phase joins the two points reached on $F_v$ by moving inside $F_v$. In Algorithm~\ref{alg:route}, $\textsc{Move}(x,i,t)$ appends the segment from $x$ to the point obtained by setting $x_i\gets t$, and skips it if $x_i=t$ already.
+
+\begin{lstlisting}[caption={Boundary-skeleton routing for one connection ($d\ge2$).},label={alg:route},captionpos=t]
+ESCAPE($x$, $w_0,\ldots,w_m$, $a$, $\sigma$, $z$):   // $\sigma=\pm1$: source/target side; $z$: other endpoint
+  (E0) Move($x$, $a$, $u_{w_0,a}$ if $\sigma=+1$ else $\ell_{w_0,a}$)
+  (E1) for $j = 0,\ldots,m-1$:
+         if $x \notin \partial B_{w_{j+1}}$:
+           $b \gets$ split axis of $w_{j+1}$
+           if $b \ne a$: Move($x$, $a$, bound of $B_{w_{j+1}}$ on axis $a$ on side $\sigma$)
+           else:      pick $c \ne a$;  Move($x$, $c$, bound of $B_{w_{j+1}}$ on axis $c$ nearer $z_c$)
+  (E2) $f \gets u_{w_m,a}$ if $\sigma=+1$ else $\ell_{w_m,a}$          // $f = s_v$
+       if $x_a \ne f$:
+         if no $c \ne a$ has $x_c \in \{\ell_{w_m,c}, u_{w_m,c}\}$:
+           pick $c \ne a$;  Move($x$, $c$, bound of $B_{w_m}$ on axis $c$ nearer $z_c$)
+         Move($x$, $a$, $f$)
+  return $x$
+
+ROUTE($p$, $q$, $v$):
+  $x \gets$ ESCAPE($p$, path $L_P \to c^-$, $a_v$, $+1$, $q$)
+  $y \gets$ ESCAPE($q$, path $L_Q \to c^+$, $a_v$, $-1$, $p$)     // recorded, then reversed
+  (C) for each axis $i \ne a_v$: Move($x$, $i$, $y_i$)
+  append the reversed segments of the target-side escape
+\end{lstlisting}
+
+The choices of $c$ and of the nearer bound in (E1) and (E2) only steer the route towards the other endpoint. The proofs below hold for every choice. The implementation picks the axis on which $z$ is farthest from $x$.
+
+\section{Correctness}\label{sec:correctness}
+
+Throughout this section $d\ge2$. Fix a connection through $v$ with $a=a_v$ and $s=s_v$, and consider the source-side escape. The target side is identical after reflecting axis $a$.
+
+\begin{lemma}[Escape invariants]\label{lem:escape}
+In the source-side escape:
+\begin{enumerate}[label=(\alph*)]
+\item the segment emitted in (E0) lies in $L_P$, and afterwards $x\in\partial L_P=\partial B_{w_0}$;
+\item before iteration $j$ of (E1), $x\in\partial B_{w_j}$; the segment emitted in iteration $j$, if any, lies in $\partial B_{w_j}$; and afterwards $x\in\partial B_{w_{j+1}}$;
+\item the segments emitted in (E2) lie in $\partial B_{c^-}$, and afterwards $x\in F_v$.
+\end{enumerate}
+\end{lemma}
+\begin{proof}
+(a) Initially $x=p\in R_P\subseteq L_P$. (E0) changes only $x_a$, from $r^+_{P,a}$ to $u_{L_P,a}\ge r^+_{P,a}$. Every point of the segment lies in $L_P$, and the final point has $x_a=u_{L_P,a}$, so it lies on $\partial L_P$.
+
+(b) The first claim holds for $j=0$ by (a). Suppose $x\in\partial B_{w_j}$ at the start of iteration $j$. If $x\in\partial B_{w_{j+1}}$, nothing is emitted. Otherwise, by Lemma~\ref{lem:child-face} applied to the child $w_j$ of $w_{j+1}$, $x_b=s_{w_{j+1}}$ where $b=a_{w_{j+1}}$. The move changes one coordinate $c\ne b$ and gives it a value $t$ that is a bound of $B_{w_{j+1}}$ on axis $c$. Since $c\ne b$, the interval of $B_{w_j}$ on axis $c$ equals that of $B_{w_{j+1}}$, so it contains both the old $x_c$ and $t$. Throughout the segment $x_b=s_{w_{j+1}}$ is fixed, and this is a bound of $B_{w_j}$ on axis $b$. Every other coordinate stays in its $B_{w_j}$ interval. Hence the segment lies in the face of $B_{w_j}$ at $x_b=s_{w_{j+1}}$, which is contained in $\partial B_{w_j}$. Afterwards $x_c=t$ is a bound of $B_{w_{j+1}}$, so $x\in\partial B_{w_{j+1}}$.
+
+(c) By (b), on entry to (E2) $x\in\partial B_{c^-}$, and $f=u_{c^-,a}=s$. If $x_a=f$ there is nothing to do and $x\in F_v$. Otherwise, if some $c\ne a$ has $x_c$ at a bound of $B_{c^-}$, the final move changes only $x_a$, within $[\ell_{c^-,a},s]$, while $x_c$ stays at that bound. The segment therefore lies in a face of $B_{c^-}$. If no such $c$ exists, then $x\in\partial B_{c^-}$ forces $x_a$ to be a bound of $B_{c^-}$ on axis $a$, and since $x_a\neq s$ it is $\ell_{c^-,a}$. The preliminary move changes some $x_c$, $c\ne a$, to a bound of $B_{c^-}$ while $x_a=\ell_{c^-,a}$ stays fixed, so it lies in a face of $B_{c^-}$. After it, the previous case applies. Finally $x_a=s$ and every other coordinate lies in the interval of $B_{c^-}$, which equals that of $B_v$. Hence $x\in F_v$.
+\end{proof}
+
+\begin{lemma}[Connect phase]\label{lem:connect}
+Let $x,y\in F_v$ be the points returned by the two escapes. Phase (C) emits at most $d-1$ segments, all contained in $F_v$, and ends at $y$.
+\end{lemma}
+\begin{proof}
+By Lemma~\ref{lem:escape}(c) and its mirror image, $x_a=y_a=s$. The set $F_v=\{s\}\times\prod_{i\ne a}[\ell_{v,i},u_{v,i}]$ is a box. Changing one coordinate $i\ne a$ from $x_i$ to $y_i$, both in $[\ell_{v,i},u_{v,i}]$, keeps every intermediate point in $F_v$. After all $d-1$ coordinates have been changed, the point equals $y$.
+\end{proof}
+
+\begin{theorem}[Termination, orthogonality and size]\label{thm:termination}
+For $d\ge2$, Algorithm~\ref{alg:route} terminates and returns an orthogonal route from $p$ to $q$ with at most $2H+d+3$ segments, all contained in $B_v\subseteq B$.
+\end{theorem}
+\begin{proof}
+Every loop in Algorithm~\ref{alg:route} runs over a finite range fixed in advance, and \textsc{Move} changes exactly one coordinate. The source escape emits at most $1+m+2$ segments and the target escape at most $1+m'+2$, where $m,m'\le H-1$ because $c^\pm$ lie at least one level below the root. Phase (C) emits at most $d-1$ segments. The total is at most $m+m'+d+5\le 2H+d+3$. Consecutive segments share endpoints by construction, and reversing the target escape makes the route end at $q$. Containment in $B_v$ follows from Lemmas~\ref{lem:escape} and~\ref{lem:connect}, since all the boxes and faces involved lie in $B_v$.
+\end{proof}
+
+\begin{theorem}[Skeleton invariant]\label{thm:skeleton}
+For $d\ge2$, the route $\gamma$ returned by Algorithm~\ref{alg:route} satisfies $\gamma\cap\interior L=\varnothing$ for every leaf $L\notin\{L_P,L_Q\}$, whether or not $L$ is occupied.
+\end{theorem}
+\begin{proof}
+By Lemmas~\ref{lem:escape} and~\ref{lem:connect}, every segment of $\gamma$ lies either in $L_P$ (the (E0) segment of the source side), or in $L_Q$ (its mirror image), or in the boundary of a BSP node box: the boundary of some $B_{w_j}$, of some $B_{w'_j}$, of $B_{c^\pm}$, or in $F_v\subseteq\partial B_{c^-}$. Node boundaries lie in $\Sigma$ by Lemma~\ref{lem:node-boundary}. For a leaf $L\notin\{L_P,L_Q\}$, Lemma~\ref{lem:skeleton-interior} gives $\interior L\cap\Sigma=\varnothing$, $\interior L\cap L_P=\varnothing$ and $\interior L\cap L_Q=\varnothing$.
+\end{proof}
+
+This is the statement that v0.5 left as a proof obligation, now proved for a different routing rule. It is in fact stronger: the route stays out of the interior of \emph{every} non-endpoint leaf, not only of occupied ones.
+
+\begin{theorem}[Finite-width non-intersection]\label{thm:width}
+Let $d\ge2$ and let $R_L$ be the room of a leaf $L\notin\{L_P,L_Q\}$. If $0\le h<\delta_L$, then $C_h(\gamma)\cap R_L=\varnothing$. The bound is tight: there are instances with $h=\delta_L$ in which $C_h(\gamma)\cap R_L\ne\varnothing$.
+\end{theorem}
+\begin{proof}
+By Theorem~\ref{thm:skeleton}, no point of $\gamma$ lies in $\interior L$, so Lemma~\ref{lem:clearance} gives $\dinf(\gamma,R_L)\ge\delta_L$. If some $z\in R_L\cap C_h(\gamma)$ existed, there would be an $x\in\gamma$ with $\|x-z\|_\infty\le h<\delta_L$, a contradiction. For tightness, let $B=[0,300]\times[0,100]$. The root splits $x_1$ at $100$ into $L_P=[0,100]\times[0,100]$ and $c^+=[100,300]\times[0,100]$, and $c^+$ splits $x_1$ at $200$ into $L=[100,200]\times[0,100]$ and $L_Q=[200,300]\times[0,100]$. The rooms are $R_P=[10,90]\times[10,90]$, $R_L=[110,190]\times[10,90]$ (so $\delta_L=10$) and $R_Q=[210,290]\times[10,90]$. Connecting $p=(90,50)$ to $q=(210,50)$ through the root, Algorithm~\ref{alg:route} returns $(90,50)\to(100,50)\to(100,0)\to(200,0)\to(200,50)\to(210,50)$. Its corridor of half-width $h=10$ contains $(150,10)\in R_L$.
+\end{proof}
+
+\begin{corollary}[Global width bound]\label{cor:global}
+Let $\delta=\min\{\delta_L: L\text{ occupied}\}$. Every corridor with half-width $h<\delta$ is disjoint from every room other than its own two endpoint rooms.
+\end{corollary}
+
+\begin{remark}[Dimension one]
+For $d=1$ the skeleton is a finite set of points, and no route of positive length can avoid the leaves strictly between $L_P$ and $L_Q$. The implementation then returns the straight segment $pq$, and Theorems~\ref{thm:skeleton} and~\ref{thm:width} do not apply.
+\end{remark}
+
+\section{Complexity}
+Algorithm~\ref{alg:route} needs only the boxes on the two tree paths from $L_P$ and $L_Q$ up to $v$, not the leaf adjacency structure. Given those paths, each of the $O(H)$ steps performs $O(d)$ comparisons, so one route costs $O(d(H+d))$ time and produces $O(H+d)$ segments (Theorem~\ref{thm:termination}). The implementation records, during the bottom-up pass that selects connections, the path of node boxes from each room's leaf to the current node, which costs $O(nH)$ space for $n$ leaves. For a balanced tree $H=O(\log n)$. These bounds exclude BSP generation and room selection.
+
+\section{The v0.5 Leaf-Walking Rule}\label{sec:legacy}
+
+Preprint v0.5 analysed a different rule. Starting in the source leaf, it first snapped the current point, on every axis, to the face of the source leaf facing the target. It then moved toward the target one coordinate at a time. When the target coordinate lay outside the current leaf it moved to that leaf's face and crossed into an adjacent leaf. The adjacent leaf was found by a lookup over leaves whose closed box contains the crossing point. v0.5 stated, as an unproved invariant, that inside every non-endpoint leaf the route keeps one coordinate on that leaf's boundary. Both claims below are reproduced by the test suite (Section~\ref{sec:evidence}).
+
+\begin{proposition}[The v0.5 invariant is false]
+There is a two-dimensional BSP of height $3$ with strictly inset rooms on which the leaf-walking route passes through the interior of a non-endpoint room. This holds for every half-width $h\ge0$, including the bare centerline.
+\end{proposition}
+\begin{proof}
+Take $B=[0,2048]^2$ and the eight leaves produced by seed~100 at depth~3 (Figure~\ref{fig:counter}). Connect the room in $L_P=[1204,2048]\times[0,283]$ from $p=(1626,250)$ to the room in $L_Q=[0,1014]\times[668,1127]$ at $q=(506,725)$, through the root, whose split is $x_2=668$. The leaf-walking route is
+\[
+(1626,250)\to(1204,250)\to(1204,333)\to(506,333)\to(506,668)\to(506,725).
+\]
+Its fourth segment lies on $x_1=506$ and runs from $x_2=333$ to $x_2=668$, across the full height of the non-endpoint leaf $L=[0,1204]\times[333,668]$. It passes through the interior of $L$'s room $R_L=[123,1080]\times[366,634]$, whose clearance is $\delta_L=33>0$.
+\end{proof}
+
+The underlying gap is that crossing into a leaf pins only the coordinate normal to the face that was crossed. The next move along that same axis then travels through the leaf's interior unless some other coordinate happens to coincide with a boundary of the leaf. On the same instance, Algorithm~\ref{alg:route} returns $(1626,250)\to(1626,283)\to(1204,283)\to(1204,668)\to(506,668)\to(506,725)$, which runs along leaf boundaries.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.0034cm,y=0.0034cm]
+  % leaves
+  \foreach \a/\b/\c/\d in {1014/1631/2048/2048, 1014/668/2048/1631, 0/1127/1014/2048, 0/668/1014/1127, 1204/283/2048/668, 1204/0/2048/283, 0/333/1204/668, 0/0/1204/333}
+    \draw[gray!70] (\a,\b) rectangle (\c,\d);
+  % rooms
+  \fill[gray!25] (1129,1675) rectangle (1932,2003);
+  \fill[blue!12] (129,725) rectangle (884,1069);
+  \fill[blue!12] (1286,32) rectangle (1965,250);
+  \fill[red!18] (123,366) rectangle (1080,634);
+  \node[font=\footnotesize] at (600,500) {$R_L$};
+  \node[font=\footnotesize] at (500,900) {$R_Q$};
+  \node[font=\footnotesize] at (1800,140) {$R_P$};
+  % v0.5 leaf walk
+  \draw[red,very thick,dashed] (1626,250)--(1204,250)--(1204,333)--(506,333)--(506,668)--(506,725);
+  % v1.0 skeleton route
+  \draw[blue!70!black,very thick] (1626,250)--(1626,283)--(1204,283)--(1204,668)--(506,668)--(506,725);
+  \fill (1626,250) circle (14) node[right,font=\footnotesize] {$p$};
+  \fill (506,725) circle (14) node[above right,font=\footnotesize] {$q$};
+\end{tikzpicture}
+\caption{The v0.5 counterexample (seed 100, depth 3). Grey lines are BSP leaves and shaded boxes are rooms. The dashed red v0.5 route cuts through the non-endpoint room $R_L$. The solid blue route from Algorithm~\ref{alg:route} stays on leaf boundaries.}
+\label{fig:counter}
+\end{figure}
+
+\paragraph{Termination.} The termination argument in v0.5 assumed that each coordinate is routed to completion before the next one starts. The implementation instead makes one step per axis on each pass over the axes. Its adjacent-leaf lookup accepts any leaf whose \emph{closed} box contains the crossing point. At a point shared by the corners of several leaves this admits more than one candidate, and a later axis can select a leaf that undoes the previous step. With a stall detector added (the walk raises an error when a full pass over all axes leaves both the point and the current leaf unchanged), the walk stalls on $11$ of $200$ two-dimensional instances at depth~7. In every observed case the stalled point is a corner of the current leaf. Without the detector these runs loop forever, allocating memory without bound. The proof of Lemma~2 in v0.5 therefore does not apply to the implementation.
+
+\begin{table}[t]
+\centering
+\caption{Routes whose centerline enters the interior of a non-endpoint occupied leaf, or intersects a non-endpoint room, over seeded instances on $B=[0,2048]^d$ (seeds $0$--$199$ for $d\in\{2,3\}$, $0$--$99$ for $d=4$). ``Stalls'' counts instances on which routing did not terminate. Routes of stalled instances are excluded. Segments per route include zero-length moves for the leaf walk. Stretch is the mean ratio of route length to $\|p-q\|_1$. Reproduce with \texttt{cargo run --release --example router\_report}.}
+\label{tab:compare}
+\small
+\begin{tabular}{cclrrrrrr}
+\toprule
+$d$ & depth & router & routes & leaf int. & room hit & stalls & seg./route & stretch\\
+\midrule
+2 & 5 & leaf walk (v0.5) & 4021 & 14 & 9 & 0 & 5.18 & 1.00\\
+2 & 5 & skeleton (v1.0) & 4021 & 0 & 0 & 0 & 3.09 & 1.10\\
+2 & 7 & leaf walk (v0.5) & 15939 & 75 & 48 & 11 & 5.20 & 1.00\\
+2 & 7 & skeleton (v1.0) & 16868 & 0 & 0 & 0 & 3.10 & 1.11\\
+3 & 5 & leaf walk (v0.5) & 4021 & 8 & 4 & 0 & 6.73 & 1.00\\
+3 & 5 & skeleton (v1.0) & 4021 & 0 & 0 & 0 & 3.54 & 1.03\\
+3 & 7 & leaf walk (v0.5) & 16712 & 31 & 26 & 2 & 6.84 & 1.00\\
+3 & 7 & skeleton (v1.0) & 16868 & 0 & 0 & 0 & 3.62 & 1.03\\
+4 & 7 & leaf walk (v0.5) & 8431 & 7 & 6 & 0 & 8.40 & 1.00\\
+4 & 7 & skeleton (v1.0) & 8431 & 0 & 0 & 0 & 4.10 & 1.01\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:compare} shows the cost of the guarantee. The leaf walk produces $L_1$-shortest centerlines when it succeeds, while the skeleton router's routes are on average 1--11\% longer, because they detour along node boundaries. In exchange, the skeleton router never failed and uses fewer segments.
+
+\section{Implementation}
+The reference implementation is written in Rust and is archived with this preprint (Data and Code Availability). It uses seeded random generation, so every run is reproducible. It stores the BSP as a binary tree of axis-aligned tiles, places strictly inset rooms in randomly selected leaves, derives one connection per internal node whose two subtrees both contain rooms, routes each connection, thickens each segment into a corridor box, and exports three-dimensional OBJ geometry for visual inspection. The function \texttt{generate} returns every intermediate structure. \texttt{generate\_with} selects between \texttt{Router::Skeleton} (Algorithm~\ref{alg:route}) and \texttt{Router::LeafWalk}, the v0.5 rule, which is retained only to reproduce Section~\ref{sec:legacy}.
+
+\subsection{Arbitrary dimension as a secondary demonstration}
+The core geometry is generic over the dimension through Rust const generics \cite{rustreference}:
+\begin{lstlisting}
+pub struct PointN<const N: usize>(pub [i64; N]);
+\end{lstlisting}
+The same parameter is propagated through rooms, tiles, BSP nodes, connections, routing and corridor construction. Splitting selects coordinate indices rather than named axes, and routing iterates over $0..N$. This is not a principal result. It demonstrates that Algorithm~\ref{alg:route} is expressed entirely through coordinate indices and interval bounds. The OBJ exporter projects to the first three coordinates. For $d>3$, correctness is checked on the $N$-dimensional data directly.
+
+\section{Verification Evidence}\label{sec:evidence}
+The tests are engineering evidence that the implementation matches the proofs. They do not replace the proofs. All tests listed in Table~\ref{tab:tests} pass in the archived version.
+
+\begin{table}[t]
+\centering
+\caption{Test coverage of the archived implementation.}
+\label{tab:tests}
+\small
+\begin{tabular}{p{0.33\linewidth}p{0.60\linewidth}}
+\toprule
+\textbf{Test family} & \textbf{What is checked} \\
+\midrule
+Skeleton invariants (property) & For every route of every instance: correct endpoints, continuity, exactly one changed coordinate per segment, at most $2H+d+3$ segments, containment in $B$, no segment meeting the interior of any non-endpoint leaf (Theorem~\ref{thm:skeleton}), and $\dinf\ge\delta_L$ to every non-endpoint room (Lemma~\ref{lem:clearance}). Run on 1000 instances in 2D and in 3D (depths 2, 3, 5, 7, 9), 300 in 4D and 180 in 5D (depths 3, 6, 8). \\
+Corridor non-intersection & At the shipped half-width $h=20$, every corridor box misses every non-endpoint room with $\delta_L>h$ (Theorem~\ref{thm:width}), on the same instances. \\
+Tightness & On the instance in the proof of Theorem~\ref{thm:width}, the router's corridor misses $R_L$ at $h=\delta_L-1$ and touches it at $h=\delta_L$. \\
+v0.5 regressions & The counterexample of Figure~\ref{fig:counter} is reproduced, and the leaf walk stalls on a known instance (2D, depth 6, seed 29). \\
+BSP splitting & Children partition the parent and differ from it only on the split axis (1D, 2D, 4D, 6D). The split-axis heuristic picks the largest remaining dimension. \\
+Point arithmetic & Generic addition, subtraction, summation and indexing. \\
+Corridor boxes & Coordinate-wise min/max normalisation and width expansion (5D). \\
+End-to-end & Full pipeline in 1D--5D. Seeded runs give byte-identical OBJ output. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Relationship to Existing Work}
+\subsection{Binary space partitions and motion planning}
+Binary space partitioning was introduced in computer graphics as a hierarchical spatial decomposition for visibility ordering \cite{fuchs1980}, so the decomposition itself is not a contribution of this paper. Tokuta studied motion planning directly with a BSP representation \cite{tokuta1991}. That work establishes that BSP cells can support motion-planning computations, so the novelty question here cannot be whether BSPs can be used for routing. The narrower question is whether the particular construction used here has been described before. The construction routes along boundaries of the node boxes on the two root-to-leaf paths of the generating BSP, with no separate global search, and carries a tight finite-width room-clearance guarantee.
+
+\subsection{Rectilinear path planning among axis-aligned obstacles}
+Rectilinear obstacle avoidance is a mature subject. De Berg, van Kreveld, Nilsson and Overmars give data structures for shortest rectilinear path queries among axis-parallel obstacles in the plane and in higher dimensions \cite{deberg1992}. Their setting allows arbitrary obstacle placement and optimises path length. The present construction does not claim shortest paths (Table~\ref{tab:compare}). Instead it exploits a structural assumption absent from a general obstacle set: every obstacle is inset inside a leaf of the same recursive partition along whose boundaries the route travels. General graph-search methods such as Dijkstra's algorithm and A* also solve broader problems \cite{dijkstra1959,hart1968}.
+
+\subsection{BSP-based dungeon generation and corridor construction}
+BSP dungeon construction is a standard constructive procedural-generation technique. Shaker et al.\ describe partitioning a dungeon area recursively, placing rooms in BSP leaves, and using the hierarchy to determine connectivity, noting that connecting rooms with a common parent can reduce corridor overlap \cite{shaker2016chapter}. Baron compares 2D dungeon-generation combinations, including BSP room placement with several corridor methods, and adapts them to a 3D game \cite{baron2017}. Yap et al.\ present a Unity BSP dungeon generator with a DFS-inspired corridor method that improves connectivity reliability \cite{yap2025}. Using a BSP both to place rooms and to decide connectivity is therefore established practice, and this paper claims no novelty for it. The candidate contribution is the specific routing rule, which travels on node-box boundaries along the tree paths, together with the proved, tight clearance condition derived from it.
+
+\subsection{Guillotine partitions and dimensional generality}
+Axis-aligned BSPs are guillotine partitions: recursive partitions of a box by axis-aligned hyperplane cuts. Guillotine partitions have been studied independently of dungeon generation, including in $d$ dimensions \cite{asinowski2014}. The $d$-dimensional implementation is therefore not a novelty claim.
+
+\subsection{Position of the present construction}
+This paper does \emph{not} claim to introduce BSPs, BSP-based motion planning, rectilinear obstacle avoidance, guillotine partitions, BSP dungeon generation or hierarchical room connectivity. Its claim is:
+\begin{quote}
+Given rooms inset inside leaves of an axis-aligned BSP in dimension $d\ge2$, the generating tree alone yields an orthogonal route with $O(H+d)$ segments, computed without a separate global search, whose corridor of half-width $h$ misses every non-endpoint room whenever $h$ is below that room's clearance from its leaf boundary. The bound is tight.
+\end{quote}
+The literature search behind this version located close work in each surrounding area. It did not locate a source stating this construction together with these guarantees. That is evidence for novelty, not proof of it: a finite search cannot rule out an equivalent algorithm.
+
+\section{Limitations}
+The model assumes axis-aligned cuts and axis-aligned rooms inside leaves. The clearance condition $h<\delta_L$ is sufficient and tight in the worst case, but a particular route may tolerate wider corridors. Routes are not shortest: in two dimensions they are about 10\% longer than $\|p-q\|_1$ on average in our experiments. Intersections between different corridors are not controlled, and connections that share a node box may overlap. A route that runs along $\partial B$ produces a corridor extending up to $h$ outside $B$. The guarantees need $d\ge2$. In the shipped generator, room inset is proportional to leaf size and truncated to integers, so very small leaves can have $\delta_L\le h$ for the default half-width $h=20$. Theorem~\ref{thm:width} then makes no promise for those rooms, and the tests check corridor disjointness only where $\delta_L>h$.
+
+\section{Conclusion}
+This paper isolates a constructive orthogonal routing procedure for rooms embedded in a binary space partition. The procedure leaves each endpoint room inside its own leaf, climbs the tree while staying on node-box boundaries, and joins the two sides on the split face of the connecting node. All of its guarantees are proved: termination with $O(H+d)$ segments, avoidance of every non-endpoint leaf interior, and a tight finite-width clearance condition. The proofs reduce to two observations, that node-box boundaries lie on the leaf skeleton and that every point outside a leaf's interior is at least $\delta_L$ from its room. The leaf-walking rule of v0.5 has neither the boundary invariant nor guaranteed termination, as the explicit counterexamples show. The dimension-generic implementation and its property tests are archived with the paper.
+
+\section*{Data and Code Availability}
+The Rust implementation, the property tests and the scripts that reproduce Table~\ref{tab:compare} and Figure~\ref{fig:counter} are archived at \url{https://doi.org/\codeDOI}. Run \texttt{cargo test --release} for the test suite, \texttt{cargo run --release --example router\_report} for Table~\ref{tab:compare}, and \texttt{cargo run --release --example counterexample} for Figure~\ref{fig:counter}.
+
+\section*{Statement on AI-Assisted Tools}
+ChatGPT (OpenAI) was used during the preparation of versions up to v0.5 as a research and writing aid, for discussion of proof structure, notation, organisation, literature-search strategy and editing. In preparing v1.0, Claude (Anthropic) was used to test the v0.5 claims against the implementation, which surfaced the counterexamples in Section~\ref{sec:legacy}, and to help draft the revised routing procedure, its proofs, the property tests and the manuscript text. AI-generated output was not treated as an authoritative source, and scholarly claims are attributed to the references below. The author is solely responsible for the mathematical claims, software, source verification and final manuscript.
+
+\section*{Version History}
+\begin{description}[leftmargin=2.5em,style=nextline]
+\item[v1.0 (November 2026)] The routing rule is replaced by boundary-skeleton routing (Algorithm~\ref{alg:route}). The boundary invariant, termination and tight clearance theorems are proved in full. The v0.5 rule is shown to violate its invariant and to fail to terminate (Section~\ref{sec:legacy}). Property-based verification and the reproducible comparison of Table~\ref{tab:compare} are added. Listing rendering is fixed.
+\item[v0.5 (September 2026)] Public review draft. The boundary invariant was stated as an open proof obligation.
+\end{description}
+
+\begin{thebibliography}{99}
+
+\bibitem{fuchs1980}
+H. Fuchs, Z. M. Kedem, and B. F. Naylor,
+``On visible surface generation by a priori tree structures,''
+\emph{ACM SIGGRAPH Computer Graphics}, vol. 14, no. 3, pp. 124--133, 1980.
+doi:10.1145/965105.807481.
+
+\bibitem{tokuta1991}
+A. O. Tokuta,
+``Motion planning using binary space partitioning,''
+in \emph{Proceedings of the IEEE/RSJ International Workshop on Intelligent Robots and Systems (IROS)}, pp. 86--90, 1991.
+doi:10.1109/IROS.1991.174431.
+
+\bibitem{deberg1992}
+M. de Berg, M. van Kreveld, B. J. Nilsson, and M. H. Overmars,
+``Shortest path queries in rectilinear worlds,''
+\emph{International Journal of Computational Geometry \& Applications}, vol. 2, no. 3, pp. 287--309, 1992.
+doi:10.1142/S0218195992000172.
+
+\bibitem{dijkstra1959}
+E. W. Dijkstra,
+``A note on two problems in connexion with graphs,''
+\emph{Numerische Mathematik}, vol. 1, pp. 269--271, 1959.
+doi:10.1007/BF01386390.
+
+\bibitem{hart1968}
+P. E. Hart, N. J. Nilsson, and B. Raphael,
+``A formal basis for the heuristic determination of minimum cost paths,''
+\emph{IEEE Transactions on Systems Science and Cybernetics}, vol. 4, no. 2, pp. 100--107, 1968.
+doi:10.1109/TSSC.1968.300136.
+
+\bibitem{shaker2016chapter}
+N. Shaker, A. Liapis, J. Togelius, R. Lopes, and R. Bidarra,
+``Constructive generation methods for dungeons and levels,''
+in \emph{Procedural Content Generation in Games}, N. Shaker, J. Togelius, and M. J. Nelson, Eds., Springer, 2016, pp. 31--55.
+doi:10.1007/978-3-319-42716-4\_3.
+
+\bibitem{baron2017}
+J. R. Baron,
+``Procedural dungeon generation analysis and adaptation,''
+in \emph{Proceedings of the 55th Annual ACM Southeast Regional Conference (ACM SE '17)}, pp. 168--171, 2017.
+doi:10.1145/3077286.3077566.
+
+\bibitem{yap2025}
+J. M. Yap, N. C. Woo, B. S. Tan, and K. S. Chong,
+``From algorithm to playable space: A technical note on BSP-based dungeon design,''
+\emph{International Journal of Creative Multimedia}, vol. 6, no. 2, pp. 287--308, 2025.
+doi:10.33093/ijcm.2025.6.2.16.
+
+\bibitem{asinowski2014}
+A. Asinowski, G. Barequet, T. Mansour, and R. Y. Pinter,
+``Cut equivalence of $d$-dimensional guillotine partitions,''
+\emph{Discrete Mathematics}, vol. 331, pp. 165--174, 2014.
+doi:10.1016/j.disc.2014.05.014.
+
+\bibitem{rustreference}
+The Rust Project Developers,
+``Generic parameters,'' \emph{The Rust Reference}.
+\url{https://doc.rust-lang.org/reference/items/generics.html}. Accessed November 2026.
+
+\end{thebibliography}
+
+\end{document}
